@@ -151,11 +151,11 @@ class Repository(private val context: Context) {
     }
 
     /** 시도별 상태 파일: 1분 안에 받은 것은 다시 받지 않는다. */
-    suspend fun loadStatus(zones: Set<String>): Map<String, Snapshot> = withContext(Dispatchers.IO) {
+    suspend fun loadStatus(zones: Set<String>, maxAgeMs: Long = 60_000L): Map<String, Snapshot> = withContext(Dispatchers.IO) {
         val result = mutableMapOf<String, Snapshot>()
         for (z in zones) {
             val cached = statusCache[z]
-            if (cached != null && System.currentTimeMillis() - cached.first < 60_000L) {
+            if (cached != null && System.currentTimeMillis() - cached.first < maxAgeMs) {
                 result[z] = cached.second
                 continue
             }
@@ -192,6 +192,8 @@ class Repository(private val context: Context) {
         }
         return Snapshot(root.optInt("t"), map)
     }
+
+    fun byId(id: String): Station? = stations.firstOrNull { it.id == id }
 
     fun nearby(lat: Double, lng: Double, radiusM: Double, limit: Int): List<Station> =
         stations.asSequence()

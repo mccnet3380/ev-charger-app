@@ -26,7 +26,13 @@ fun availability(station: Station, status: Map<String, ChargerStatus>?): Availab
 }
 
 object StationSheet {
-    fun show(context: Context, station: Station, status: Map<String, ChargerStatus>?, takenMin: Int?) {
+    fun show(
+        context: Context,
+        station: Station,
+        status: Map<String, ChargerStatus>?,
+        takenMin: Int?,
+        onWatch: (Station) -> Unit,
+    ) {
         val dialog = BottomSheetDialog(context)
         val view = LayoutInflater.from(context).inflate(R.layout.sheet_station, null)
         val now = nowMin()
@@ -87,6 +93,35 @@ object StationSheet {
             if (station.note.isNotBlank() && station.note != "null") add("안내: ${station.note}")
         }
         view.findViewById<TextView>(R.id.info).text = info.joinToString("\n")
+
+        val favBtn = view.findViewById<MaterialButton>(R.id.favorite)
+        fun paintFav() {
+            favBtn.text = if (Favorites.has(context, station.id)) "★ 즐겨찾기됨" else "☆ 즐겨찾기"
+        }
+        paintFav()
+        favBtn.setOnClickListener {
+            Favorites.toggle(context, station.id)
+            paintFav()
+        }
+
+        val watchBtn = view.findViewById<MaterialButton>(R.id.watch)
+        fun paintWatch() {
+            watchBtn.text = when {
+                Watch.current(context) == station.id -> "🔕 알림 취소"
+                free > 0 -> "지금 빈자리 있음"
+                else -> "🔔 비면 알려줘"
+            }
+            watchBtn.isEnabled = free == 0 || Watch.current(context) == station.id
+        }
+        paintWatch()
+        watchBtn.setOnClickListener {
+            if (Watch.current(context) == station.id) {
+                Watch.stop(context)
+            } else {
+                onWatch(station)
+            }
+            paintWatch()
+        }
 
         view.findViewById<MaterialButton>(R.id.nav_kakao).setOnClickListener {
             open(

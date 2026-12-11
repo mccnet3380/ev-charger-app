@@ -42,12 +42,12 @@
     </com.google.android.material.card.MaterialCardView>
 
     <com.google.android.material.button.MaterialButton
-        android:id="@+id/refresh_button"
+        android:id="@+id/favorites_button"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|center_horizontal"
         android:layout_marginBottom="28dp"
-        android:text="이 지역 새로고침"
+        android:text="★ 즐겨찾기"
         app:cornerRadius="24dp" />
 
     <com.google.android.material.floatingactionbutton.FloatingActionButton

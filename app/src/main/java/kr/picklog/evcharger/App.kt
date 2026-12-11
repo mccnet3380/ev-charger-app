@@ -11,5 +11,6 @@ class App : Application() {
         super.onCreate()
         KakaoMapSdk.init(this, BuildConfig.KAKAO_NATIVE_KEY)
         repo = Repository(this)
+        Watch.createChannel(this)
     }
 }

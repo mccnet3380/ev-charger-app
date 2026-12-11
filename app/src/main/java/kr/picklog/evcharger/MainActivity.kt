@@ -3,10 +3,14 @@ package kr.picklog.evcharger
 import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
@@ -23,6 +27,7 @@ import com.kakao.vectormap.camera.CameraUpdateFactory
 import com.kakao.vectormap.label.LabelOptions
 import com.kakao.vectormap.label.LabelStyle
 import com.kakao.vectormap.label.LabelStyles
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
@@ -37,15 +42,58 @@ class MainActivity : AppCompatActivity() {
     private val repo by lazy { (application as App).repo }
     private val shown = mutableMapOf<String, Station>()
     private var snapshots: Map<String, Snapshot> = emptyMap()
+    private var refreshJob: Job? = null
 
     // 기본 위치: 서울시청 (위치 권한이 없을 때)
     private var centerLat = 37.5665
     private var centerLng = 126.9780
+    private var zoom = 14
 
-    private val permission = registerForActivityResult(
+    // 마지막으로 핀을 그린 기준
+    private var drawnLat = 0.0
+    private var drawnLng = 0.0
+    private var drawnZoom = -1
+    private var drawnAt = 0L
+
+    private val handler = Handler(Looper.getMainLooper())
+    private var lastSeenLat = 0.0
+    private var lastSeenLng = 0.0
+    private var lastSeenZoom = -1
+    private var stillTicks = 0
+
+    /** 1초마다 지도 위치를 보고, 움직임이 멈추면 그 자리 기준으로 핀을 다시 그린다. 2분마다 상태도 새로 받는다. */
+    private val watcher = object : Runnable {
+        override fun run() {
+            val pos = map?.cameraPosition
+            if (pos != null) {
+                val lat = pos.position.latitude
+                val lng = pos.position.longitude
+                val z = pos.zoomLevel
+                val moved = distanceM(lat, lng, lastSeenLat, lastSeenLng) > 20 || z != lastSeenZoom
+                lastSeenLat = lat; lastSeenLng = lng; lastSeenZoom = z
+                stillTicks = if (moved) 0 else stillTicks + 1
+                val far = distanceM(lat, lng, drawnLat, drawnLng) > radiusFor(z) * 0.3 || z != drawnZoom
+                val stale = System.currentTimeMillis() - drawnAt > 120_000L
+                if (stillTicks >= 1 && (far || stale)) {
+                    centerLat = lat; centerLng = lng; zoom = z
+                    refresh()
+                }
+            }
+            handler.postDelayed(this, 1000L)
+        }
+    }
+
+    private val locationPermission = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { result ->
         if (result.values.any { it }) moveToMyLocation() else refresh()
+    }
+
+    private var pendingWatch: Station? = null
+    private val notifyPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        val s = pendingWatch ?: return@registerForActivityResult
+        pendingWatch = null
+        if (ok) startWatch(s) else Toast.makeText(this, "알림을 허용해야 빈자리 알림을 받을 수 있어요", Toast.LENGTH_LONG).show()
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -54,13 +102,7 @@ class MainActivity : AppCompatActivity() {
         mapView = findViewById(R.id.map_view)
         statusText = findViewById(R.id.status_text)
 
-        findViewById<MaterialButton>(R.id.refresh_button).setOnClickListener {
-            map?.cameraPosition?.position?.let {
-                centerLat = it.latitude
-                centerLng = it.longitude
-            }
-            refresh()
-        }
+        findViewById<MaterialButton>(R.id.favorites_button).setOnClickListener { showFavorites() }
         findViewById<FloatingActionButton>(R.id.my_location_button).setOnClickListener { moveToMyLocation() }
 
         mapView.start(object : MapLifeCycleCallback() {
@@ -90,39 +132,98 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun radiusFor(z: Int): Double = when {
+        z >= 16 -> 2_000.0
+        z == 15 -> 3_000.0
+        z == 14 -> 5_000.0
+        z == 13 -> 9_000.0
+        z == 12 -> 15_000.0
+        else -> 0.0
+    }
+
     private fun setupLabels(kakaoMap: KakaoMap) {
         val lm = kakaoMap.labelManager ?: return
         styleFree = lm.addLabelStyles(LabelStyles.from(LabelStyle.from(R.drawable.pin_free).setAnchorPoint(0.5f, 1.0f)))
         styleBusy = lm.addLabelStyles(LabelStyles.from(LabelStyle.from(R.drawable.pin_busy).setAnchorPoint(0.5f, 1.0f)))
         styleOff = lm.addLabelStyles(LabelStyles.from(LabelStyle.from(R.drawable.pin_off).setAnchorPoint(0.5f, 1.0f)))
         kakaoMap.setOnLabelClickListener { _, _, label ->
-            val station = shown[label.tag as? String]
-            if (station != null) {
-                val snap = snapshots[station.zcode]
-                StationSheet.show(this, station, snap?.byStation?.get(station.id), snap?.takenMin)
-            }
+            shown[label.tag as? String]?.let { openStation(it) }
             true
         }
     }
 
+    private fun openStation(station: Station) {
+        val snap = snapshots[station.zcode]
+        StationSheet.show(this, station, snap?.byStation?.get(station.id), snap?.takenMin) { askWatch(it) }
+    }
+
+    private fun askWatch(station: Station) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingWatch = station
+            notifyPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+        } else {
+            startWatch(station)
+        }
+    }
+
+    private fun startWatch(station: Station) {
+        Watch.start(this, station.id)
+        Toast.makeText(
+            this,
+            "${station.name}에 빈자리가 생기면 알려 드릴게요 (최대 ${Watch.LIMIT_MIN}분)",
+            Toast.LENGTH_LONG,
+        ).show()
+    }
+
+    /** 즐겨찾기 목록: 지금 상태를 같이 보여 주고, 누르면 지도에서 연다. */
+    private fun showFavorites() {
+        val ids = Favorites.all(this)
+        val list = ids.mapNotNull { repo.byId(it) }
+        if (list.isEmpty()) {
+            Toast.makeText(this, "충전소를 눌러 ☆ 즐겨찾기를 추가해 보세요", Toast.LENGTH_LONG).show()
+            return
+        }
+        lifecycleScope.launch {
+            val snaps = repo.loadStatus(list.map { it.zcode }.toSet())
+            snapshots = snapshots + snaps
+            val labels = list.map { s ->
+                val st = snaps[s.zcode]?.byStation?.get(s.id)
+                val free = s.chargers.count { st?.get(it.id)?.stat == 2 }
+                "${s.name}\n   급속 ${free}/${s.chargers.size}대 사용 가능"
+            }.toTypedArray()
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("즐겨찾기")
+                .setItems(labels) { _, i ->
+                    val s = list[i]
+                    map?.moveCamera(CameraUpdateFactory.newCenterPosition(LatLng.from(s.lat, s.lng), 15))
+                    centerLat = s.lat; centerLng = s.lng; zoom = 15
+                    refresh { openStation(s) }
+                }
+                .setNegativeButton("닫기", null)
+                .show()
+        }
+    }
+
     private fun askLocation() {
-        val granted = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-            .any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
-        if (granted) {
+        if (hasLocation()) {
             moveToMyLocation()
         } else {
-            permission.launch(
+            locationPermission.launch(
                 arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
             )
         }
     }
 
+    private fun hasLocation() =
+        listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
+            .any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
+
     /** 현재 위치는 이 폰 안에서만 쓰고 서버로 보내지 않는다. */
     @SuppressLint("MissingPermission")
     private fun moveToMyLocation() {
-        val granted = listOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION)
-            .any { ContextCompat.checkSelfPermission(this, it) == PackageManager.PERMISSION_GRANTED }
-        if (!granted) {
+        if (!hasLocation()) {
             askLocation()
             return
         }
@@ -132,6 +233,7 @@ class MainActivity : AppCompatActivity() {
                 if (loc != null) {
                     centerLat = loc.latitude
                     centerLng = loc.longitude
+                    zoom = 14
                     map?.moveCamera(CameraUpdateFactory.newCenterPosition(LatLng.from(centerLat, centerLng), 14))
                 } else {
                     Toast.makeText(this, "현재 위치를 찾지 못했어요", Toast.LENGTH_SHORT).show()
@@ -141,18 +243,29 @@ class MainActivity : AppCompatActivity() {
             .addOnFailureListener { refresh() }
     }
 
-    /** 지도 중심 반경 5km 안의 급속 충전소(최대 200곳)를 상태와 함께 다시 그린다. */
-    private fun refresh() {
+    /** 지도 중심 반경(확대 수준에 따라 2~15km) 안의 급속 충전소(최대 300곳)를 상태와 함께 다시 그린다. */
+    private fun refresh(after: (() -> Unit)? = null) {
         val kakaoMap = map ?: return
         if (repo.stations.isEmpty()) return
-        val near = repo.nearby(centerLat, centerLng, 5_000.0, 200)
-        if (near.isEmpty()) {
-            statusText.text = "주변 5km 안에 급속 충전소가 없어요"
+        drawnLat = centerLat; drawnLng = centerLng; drawnZoom = zoom; drawnAt = System.currentTimeMillis()
+        val radius = radiusFor(zoom)
+        if (radius == 0.0) {
+            kakaoMap.labelManager?.layer?.removeAll()
+            shown.clear()
+            statusText.text = "지도를 조금 더 확대하면 충전소가 보여요"
             return
         }
-        statusText.text = "상태 확인 중…"
-        lifecycleScope.launch {
-            snapshots = repo.loadStatus(near.map { it.zcode }.toSet())
+        val near = repo.nearby(centerLat, centerLng, radius, 300)
+        val km = (radius / 1000).toInt()
+        if (near.isEmpty()) {
+            kakaoMap.labelManager?.layer?.removeAll()
+            shown.clear()
+            statusText.text = "이 근처 ${km}km 안에 급속 충전소가 없어요"
+            return
+        }
+        refreshJob?.cancel()
+        refreshJob = lifecycleScope.launch {
+            snapshots = snapshots + repo.loadStatus(near.map { it.zcode }.toSet())
             val layer = kakaoMap.labelManager?.layer ?: return@launch
             layer.removeAll()
             shown.clear()
@@ -173,19 +286,22 @@ class MainActivity : AppCompatActivity() {
                 )
                 shown[s.id] = s
             }
-            val taken = snapshots.values.maxOfOrNull { it.takenMin }
-            val when_ = if (taken != null) " · ${ago(nowMin() - taken)} 기준" else ""
-            statusText.text = "주변 5km 급속 충전소 ${near.size}곳 중 ${free}곳 빈자리 있음$when_"
+            val taken = near.mapNotNull { snapshots[it.zcode]?.takenMin }.maxOrNull()
+            val whenText = if (taken != null) " · ${ago(nowMin() - taken)} 기준" else ""
+            statusText.text = "주변 ${km}km 급속 충전소 ${near.size}곳 중 ${free}곳 빈자리 있음$whenText"
+            after?.invoke()
         }
     }
 
     override fun onResume() {
         super.onResume()
         mapView.resume()
+        handler.postDelayed(watcher, 1000L)
     }
 
     override fun onPause() {
         super.onPause()
+        handler.removeCallbacks(watcher)
         mapView.pause()
     }
 }
