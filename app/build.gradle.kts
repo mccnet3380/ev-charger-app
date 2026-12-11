@@ -15,7 +15,7 @@ android {
         versionName = "0.1." + (System.getenv("GITHUB_RUN_NUMBER") ?: "0")
         buildConfigField("String", "KAKAO_NATIVE_KEY", "\"${System.getenv("KAKAO_NATIVE_KEY") ?: ""}\"")
         buildConfigField("String", "DATA_BASE", "\"https://yxpcvfbcqqemtsxzhbft.supabase.co/storage/v1/object/public/ev\"")
-        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
     }
 
     signingConfigs {
