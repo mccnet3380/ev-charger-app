@@ -28,13 +28,29 @@ jobs:
           KAKAO_NATIVE_KEY: ${{ secrets.KAKAO_NATIVE_KEY }}
         run: gradle :app:assembleDebug --stacktrace
 
+      - name: Build release AAB (출시용 키가 등록된 경우만)
+        env:
+          KAKAO_NATIVE_KEY: ${{ secrets.KAKAO_NATIVE_KEY }}
+          KEYSTORE_B64: ${{ secrets.RELEASE_KEYSTORE_B64 }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ]; then echo "출시용 키 미등록 → AAB 건너뜀"; exit 0; fi
+          echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+          export RELEASE_KEYSTORE_FILE="$RUNNER_TEMP/release.jks"
+          gradle :app:bundleRelease --stacktrace
+          cp app/build/outputs/bundle/release/app-release.aab ev-charger.aab
+          rm -f "$RUNNER_TEMP/release.jks"
+
       - name: Rename APK
         run: cp app/build/outputs/apk/debug/app-debug.apk ev-charger.apk
 
       - uses: actions/upload-artifact@v4
         with:
           name: ev-charger-apk
-          path: ev-charger.apk
+          path: |
+            ev-charger.apk
+            ev-charger.aab
 
       - name: Publish to Releases (latest)
         uses: softprops/action-gh-release@v2
@@ -42,5 +58,7 @@ jobs:
           tag_name: build-${{ github.run_number }}
           name: "테스트 빌드 ${{ github.run_number }}"
           body: "폰에서 ev-charger.apk 를 눌러 설치하세요."
-          files: ev-charger.apk
+          files: |
+            ev-charger.apk
+            ev-charger.aab
           make_latest: true

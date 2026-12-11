@@ -26,10 +26,24 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        // 출시용 키: 저장소에는 없고, GitHub 비밀값으로만 빌드 때 받는다.
+        val rel = System.getenv("RELEASE_KEYSTORE_FILE")
+        if (rel != null && file(rel).exists()) {
+            create("release") {
+                storeFile = file(rel)
+                storePassword = System.getenv("RELEASE_STORE_PASSWORD")
+                keyAlias = System.getenv("RELEASE_KEY_ALIAS")
+                keyPassword = System.getenv("RELEASE_STORE_PASSWORD")
+            }
+        }
     }
 
     buildTypes {
         getByName("debug") { signingConfig = signingConfigs.getByName("debug") }
+        getByName("release") {
+            signingConfig = signingConfigs.findByName("release")
+            isMinifyEnabled = false
+        }
     }
 
     buildFeatures { buildConfig = true }
