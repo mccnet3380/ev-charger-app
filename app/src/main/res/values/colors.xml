@@ -1,0 +1,7 @@
+<resources>
+    <color name="brand">#1565C0</color>
+    <color name="free">#2E7D32</color>
+    <color name="busy">#EF6C00</color>
+    <color name="off">#757575</color>
+    <color name="text_sub">#5F6368</color>
+</resources>
