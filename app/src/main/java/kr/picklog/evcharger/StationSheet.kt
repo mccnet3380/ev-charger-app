@@ -3,27 +3,17 @@ package kr.picklog.evcharger
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.net.Uri
 import android.view.LayoutInflater
+import android.view.View
 import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.core.content.ContextCompat
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.google.android.material.button.MaterialButton
-
-enum class Availability { FREE, BUSY, OFF }
-
-/** 충전소 전체 상태: 하나라도 비어 있으면 FREE, 전부 사용 중이면 BUSY, 그 외 OFF. */
-fun availability(station: Station, status: Map<String, ChargerStatus>?): Availability {
-    if (status == null) return Availability.OFF
-    val stats = station.chargers.mapNotNull { status[it.id]?.stat }
-    return when {
-        stats.any { it == 2 } -> Availability.FREE
-        stats.isNotEmpty() && stats.all { it == 3 || it == 6 } -> Availability.BUSY
-        stats.any { it == 3 || it == 6 } -> Availability.BUSY
-        else -> Availability.OFF
-    }
-}
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
 
 object StationSheet {
     fun show(
@@ -31,55 +21,114 @@ object StationSheet {
         station: Station,
         status: Map<String, ChargerStatus>?,
         takenMin: Int?,
+        offline: Boolean,
+        alternatives: List<Alternative>,
         onWatch: (Station) -> Unit,
+        onPick: (Station) -> Unit,
     ) {
         val dialog = BottomSheetDialog(context)
         val view = LayoutInflater.from(context).inflate(R.layout.sheet_station, null)
         val now = nowMin()
+        val clock = Clock.now()
+        fun color(id: Int) = ContextCompat.getColor(context, id)
 
         view.findViewById<TextView>(R.id.name).text = station.name
 
-        val free = station.chargers.count { status?.get(it.id)?.stat == 2 }
+        // 헛걸음 방지 배지: 운영시간, 이용 제한, 주차 요금
+        val chips = view.findViewById<ChipGroup>(R.id.badges)
+        for (b in Rules.badges(station, clock)) {
+            val (bg, fg) = when (b.tone) {
+                BadgeTone.GOOD -> R.color.badge_good_bg to R.color.badge_good_fg
+                BadgeTone.INFO -> R.color.badge_info_bg to R.color.badge_info_fg
+                BadgeTone.CAUTION -> R.color.badge_caution_bg to R.color.badge_caution_fg
+                BadgeTone.WARN -> R.color.badge_warn_bg to R.color.badge_warn_fg
+            }
+            chips.addView(Chip(context).apply {
+                text = b.text
+                isClickable = false
+                isCheckable = false
+                textSize = 12f
+                chipMinHeight = 28f * resources.displayMetrics.density
+                chipBackgroundColor = ColorStateList.valueOf(color(bg))
+                setTextColor(color(fg))
+                chipStrokeWidth = 0f
+            })
+        }
+        chips.visibility = if (chips.childCount == 0) View.GONE else View.VISIBLE
+
+        val closed = Rules.closedNow(station, clock)
+        val avail = availability(station, status, now, closed)
+        val free = freeCount(station, status, now)
+        val unsure = unsureCount(station, status, now)
         val summary = view.findViewById<TextView>(R.id.summary)
-        summary.text = "급속 ${free}/${station.chargers.size}대 사용 가능"
+        summary.text = buildString {
+            if (closed) append("지금 이용 불가로 보여요 · ")
+            append("급속 ${free}/${station.chargers.size}대 사용 가능")
+            if (unsure > 0) append(" · 확인 필요 ${unsure}대")
+        }
         summary.setTextColor(
-            ContextCompat.getColor(
-                context,
-                when (availability(station, status)) {
+            color(
+                when (avail) {
                     Availability.FREE -> R.color.free
                     Availability.BUSY -> R.color.busy
+                    Availability.UNSURE -> R.color.unsure
+                    Availability.CLOSED -> R.color.warn
                     Availability.OFF -> R.color.off
                 }
             )
         )
         view.findViewById<TextView>(R.id.updated).text =
-            if (takenMin != null) "${ago(now - takenMin)} 기준 상태 · 5분마다 갱신" else "상태 정보를 불러오지 못했어요"
+            if (offline) "인터넷 연결이 안 돼 최신 상태를 못 받았어요 · " + snapshotNote(takenMin, now)
+            else snapshotNote(takenMin, now)
 
         val list = view.findViewById<LinearLayout>(R.id.chargers)
         for (c in station.chargers) {
-            val st = status?.get(c.id)
-            val row = TextView(context).apply {
+            val (line, tone) = chargerLine(status?.get(c.id), now)
+            list.addView(TextView(context).apply {
                 textSize = 15f
                 setPadding(0, 10, 0, 10)
-            }
-            val detail = when (st?.stat) {
-                2 -> st.lastEndMin?.let { " · ${ago(now - it)} 마지막 사용" } ?: ""
-                3 -> st.chargingSinceMin?.let { " · ${duration(now - it)}째 충전 중" } ?: ""
-                else -> ""
-            }
-            val label = if (st?.stat == 3) "사용 중" else Codes.statName(st?.stat ?: 9)
-            row.text = "${c.output}kW ${Codes.typeName(c.type)}\n$label$detail"
-            row.setTextColor(
-                ContextCompat.getColor(
-                    context,
-                    when (st?.stat) {
-                        2 -> R.color.free
-                        3, 6 -> R.color.busy
-                        else -> R.color.off
-                    }
+                text = "${c.output}kW ${Codes.typeName(c.type)}\n$line"
+                setTextColor(
+                    color(
+                        when (tone) {
+                            Tone.FREE -> R.color.free
+                            Tone.BUSY -> R.color.busy
+                            Tone.UNSURE -> R.color.unsure
+                            Tone.OFF -> R.color.off
+                        }
+                    )
                 )
-            )
-            list.addView(row)
+            })
+        }
+
+        // 꽉 찼거나 확실하지 않을 때: 이 충전소 좌표 기준 근처의 지금 빈 급속 충전소
+        if (avail != Availability.FREE) {
+            val title = view.findViewById<TextView>(R.id.alt_title)
+            val box = view.findViewById<LinearLayout>(R.id.alt_list)
+            title.visibility = View.VISIBLE
+            box.visibility = View.VISIBLE
+            if (alternatives.isEmpty()) {
+                box.addView(TextView(context).apply {
+                    textSize = 14f
+                    setPadding(0, 6, 0, 6)
+                    setTextColor(color(R.color.text_sub))
+                    text = "10km 안에 지금 확실히 비어 있는 급속 충전소를 찾지 못했어요"
+                })
+            }
+            for (a in alternatives) {
+                box.addView(TextView(context).apply {
+                    textSize = 15f
+                    setPadding(0, 12, 0, 12)
+                    text = "${a.station.name}\n여기서 ${distanceText(a.distanceM)} · 빈 급속 ${a.free}대  ›"
+                    setTextColor(color(R.color.free))
+                    isClickable = true
+                    isFocusable = true
+                    setOnClickListener {
+                        dialog.dismiss()
+                        onPick(a.station)
+                    }
+                })
+            }
         }
 
         val info = buildList {
@@ -87,8 +136,14 @@ object StationSheet {
             if (station.floorNum.isNotBlank() && station.floorNum != "null") {
                 add((if (station.floorType == "B") "지하 " else "지상 ") + station.floorNum + "층")
             }
-            if (station.useTime.isNotBlank()) add("운영시간: ${station.useTime}")
-            add("주차요금: " + if (station.parkingFree == "Y") "무료" else "유료 또는 확인 필요")
+            if (station.useTime.isNotBlank() && station.useTime != "null") add("운영시간: ${station.useTime}")
+            add(
+                "주차요금: " + when (station.parkingFree) {
+                    "Y" -> "무료"
+                    "N" -> "유료"
+                    else -> "확인 필요"
+                }
+            )
             if (station.busiNm.isNotBlank()) add("운영사: ${station.busiNm}" + if (station.busiCall.isNotBlank()) " ${station.busiCall}" else "")
             if (station.note.isNotBlank() && station.note != "null") add("안내: ${station.note}")
         }

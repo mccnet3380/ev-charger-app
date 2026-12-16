@@ -4,4 +4,14 @@
     <color name="busy">#EF6C00</color>
     <color name="off">#757575</color>
     <color name="text_sub">#5F6368</color>
+    <color name="unsure">#689F38</color>
+    <color name="warn">#C62828</color>
+    <color name="badge_good_bg">#E8F5E9</color>
+    <color name="badge_good_fg">#2E7D32</color>
+    <color name="badge_info_bg">#E3F2FD</color>
+    <color name="badge_info_fg">#1565C0</color>
+    <color name="badge_caution_bg">#FFF3E0</color>
+    <color name="badge_caution_fg">#E65100</color>
+    <color name="badge_warn_bg">#FFEBEE</color>
+    <color name="badge_warn_fg">#C62828</color>
 </resources>

@@ -2,6 +2,7 @@ package kr.picklog.evcharger
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -38,6 +39,10 @@ class MainActivity : AppCompatActivity() {
     private var styleFree: LabelStyles? = null
     private var styleBusy: LabelStyles? = null
     private var styleOff: LabelStyles? = null
+    private var styleUnsure: LabelStyles? = null
+
+    /** 알림을 눌러 들어왔을 때 열어 줄 충전소. 목록과 지도가 준비되면 연다. */
+    private var pendingOpenId: String? = null
 
     private val repo by lazy { (application as App).repo }
     private val shown = mutableMapOf<String, Station>()
@@ -104,6 +109,10 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<MaterialButton>(R.id.favorites_button).setOnClickListener { showFavorites() }
         findViewById<FloatingActionButton>(R.id.my_location_button).setOnClickListener { moveToMyLocation() }
+        findViewById<android.view.View>(R.id.status_card).setOnClickListener {
+            if (repo.stations.isEmpty()) loadStations() else refresh()
+        }
+        pendingOpenId = intent?.getStringExtra(Watch.EXTRA_STATION)
 
         mapView.start(object : MapLifeCycleCallback() {
             override fun onMapDestroy() {}
@@ -114,22 +123,52 @@ class MainActivity : AppCompatActivity() {
             override fun onMapReady(kakaoMap: KakaoMap) {
                 map = kakaoMap
                 setupLabels(kakaoMap)
-                askLocation()
+                if (pendingOpenId == null) askLocation() else openPending()
             }
 
             override fun getPosition(): LatLng = LatLng.from(centerLat, centerLng)
             override fun getZoomLevel(): Int = 14
         })
 
+        loadStations()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(Watch.EXTRA_STATION)?.let {
+            pendingOpenId = it
+            openPending()
+        }
+    }
+
+    private fun loadStations() {
+        statusText.text = "불러오는 중…"
         lifecycleScope.launch {
             try {
                 repo.loadStations()
                 statusText.text = "급속 충전소 ${repo.stations.size}곳"
-                refresh()
+                if (!openPending()) refresh()
             } catch (e: Exception) {
-                statusText.text = "충전소 목록을 받지 못했어요. 인터넷 연결을 확인해 주세요."
+                statusText.text = "인터넷 연결이 안 돼 충전소 목록을 받지 못했어요. 연결한 뒤 여기를 눌러 다시 시도해 주세요."
             }
         }
+    }
+
+    /** 알림에서 고른 충전소가 있으면 지도를 옮기고 연다. 열었으면 true. */
+    private fun openPending(): Boolean {
+        val id = pendingOpenId ?: return false
+        if (map == null || repo.stations.isEmpty()) return false
+        pendingOpenId = null
+        val s = repo.byId(id) ?: return false
+        focusAndOpen(s)
+        return true
+    }
+
+    private fun focusAndOpen(s: Station) {
+        map?.moveCamera(CameraUpdateFactory.newCenterPosition(LatLng.from(s.lat, s.lng), 15))
+        centerLat = s.lat; centerLng = s.lng; zoom = 15
+        refresh { openStation(s) }
     }
 
     private fun radiusFor(z: Int): Double = when {
@@ -146,15 +185,32 @@ class MainActivity : AppCompatActivity() {
         styleFree = lm.addLabelStyles(LabelStyles.from(LabelStyle.from(R.drawable.pin_free).setAnchorPoint(0.5f, 1.0f)))
         styleBusy = lm.addLabelStyles(LabelStyles.from(LabelStyle.from(R.drawable.pin_busy).setAnchorPoint(0.5f, 1.0f)))
         styleOff = lm.addLabelStyles(LabelStyles.from(LabelStyle.from(R.drawable.pin_off).setAnchorPoint(0.5f, 1.0f)))
+        styleUnsure = lm.addLabelStyles(LabelStyles.from(LabelStyle.from(R.drawable.pin_unsure).setAnchorPoint(0.5f, 1.0f)))
         kakaoMap.setOnLabelClickListener { _, _, label ->
             shown[label.tag as? String]?.let { openStation(it) }
             true
         }
     }
 
+    /**
+     * 충전소 상세. 꽉 찼을 때 보여 줄 대안은 '충전소 좌표' 기준 10km 안에서 폰이 계산한다
+     * (사용자 위치는 쓰지 않고, 서버에 아무것도 보내지 않는다).
+     */
     private fun openStation(station: Station) {
-        val snap = snapshots[station.zcode]
-        StationSheet.show(this, station, snap?.byStation?.get(station.id), snap?.takenMin) { askWatch(it) }
+        lifecycleScope.launch {
+            val around = repo.nearby(station.lat, station.lng, 10_000.0, 80)
+            snapshots = snapshots + repo.loadStatus(around.map { it.zcode }.toSet() + station.zcode)
+            val offline = repo.statusFailed
+            val snap = snapshots[station.zcode]
+            val alts = alternatives(
+                station, around, { s -> snapshots[s.zcode]?.byStation?.get(s.id) }, nowMin(), Clock.now(),
+            )
+            StationSheet.show(
+                this@MainActivity, station, snap?.byStation?.get(station.id), snap?.takenMin, offline, alts,
+                onWatch = { askWatch(it) },
+                onPick = { focusAndOpen(it) },
+            )
+        }
     }
 
     private fun askWatch(station: Station) {
@@ -172,7 +228,7 @@ class MainActivity : AppCompatActivity() {
         Watch.start(this, station.id)
         Toast.makeText(
             this,
-            "${station.name}에 빈자리가 생기면 알려 드릴게요 (최대 ${Watch.LIMIT_MIN}분)",
+            "${station.name}에 빈자리가 생기면 알려 드릴게요 (최대 ${Watch.LIMIT_MIN}분). 끝까지 안 비면 근처 빈 곳을 같이 알려 드려요.",
             Toast.LENGTH_LONG,
         ).show()
     }
@@ -188,18 +244,17 @@ class MainActivity : AppCompatActivity() {
         lifecycleScope.launch {
             val snaps = repo.loadStatus(list.map { it.zcode }.toSet())
             snapshots = snapshots + snaps
+            val now = nowMin()
             val labels = list.map { s ->
                 val st = snaps[s.zcode]?.byStation?.get(s.id)
-                val free = s.chargers.count { st?.get(it.id)?.stat == 2 }
-                "${s.name}\n   급속 ${free}/${s.chargers.size}대 사용 가능"
+                val free = freeCount(s, st, now)
+                val unsure = unsureCount(s, st, now)
+                "${s.name}\n   급속 ${free}/${s.chargers.size}대 사용 가능" + if (unsure > 0) " · 확인 필요 ${unsure}대" else ""
             }.toTypedArray()
             AlertDialog.Builder(this@MainActivity)
                 .setTitle("즐겨찾기")
                 .setItems(labels) { _, i ->
-                    val s = list[i]
-                    map?.moveCamera(CameraUpdateFactory.newCenterPosition(LatLng.from(s.lat, s.lng), 15))
-                    centerLat = s.lat; centerLng = s.lng; zoom = 15
-                    refresh { openStation(s) }
+                    focusAndOpen(list[i])
                 }
                 .setNegativeButton("닫기", null)
                 .show()
@@ -270,13 +325,23 @@ class MainActivity : AppCompatActivity() {
             layer.removeAll()
             shown.clear()
             var free = 0
+            var unsure = 0
+            var closed = 0
+            val now = nowMin()
+            val clock = Clock.now()
             for (s in near) {
-                val avail = availability(s, snapshots[s.zcode]?.byStation?.get(s.id))
-                if (avail == Availability.FREE) free++
+                val avail = availability(s, snapshots[s.zcode]?.byStation?.get(s.id), now, Rules.closedNow(s, clock))
+                when (avail) {
+                    Availability.FREE -> free++
+                    Availability.UNSURE -> unsure++
+                    Availability.CLOSED -> closed++
+                    else -> {}
+                }
                 val style = when (avail) {
                     Availability.FREE -> styleFree
                     Availability.BUSY -> styleBusy
-                    Availability.OFF -> styleOff
+                    Availability.UNSURE -> styleUnsure
+                    Availability.CLOSED, Availability.OFF -> styleOff
                 } ?: continue
                 layer.addLabel(
                     LabelOptions.from(s.id, LatLng.from(s.lat, s.lng))
@@ -286,9 +351,19 @@ class MainActivity : AppCompatActivity() {
                 )
                 shown[s.id] = s
             }
-            val taken = near.mapNotNull { snapshots[it.zcode]?.takenMin }.maxOrNull()
-            val whenText = if (taken != null) " · ${ago(nowMin() - taken)} 기준" else ""
-            statusText.text = "주변 ${km}km 급속 충전소 ${near.size}곳 중 ${free}곳 빈자리 있음$whenText"
+            val taken = near.mapNotNull { snapshots[it.zcode]?.takenMin }.minOrNull()
+            val counts = buildString {
+                append("주변 ${km}km 급속 ${near.size}곳 · 빈자리 ${free}곳")
+                if (unsure > 0) append(" · 확인 필요 ${unsure}곳")
+                if (closed > 0) append(" · 지금 이용 불가 ${closed}곳")
+            }
+            statusText.text = when {
+                repo.statusFailed && taken == null ->
+                    "인터넷 연결이 안 돼 충전 상태를 받지 못했어요. 연결한 뒤 여기를 눌러 다시 시도해 주세요."
+                repo.statusFailed ->
+                    "$counts\n인터넷 연결이 안 돼 ${ago(now - taken!!)} 정보를 보여 드려요 · 눌러서 다시 시도"
+                else -> "$counts\n${snapshotNote(taken, now)}"
+            }
             after?.invoke()
         }
     }

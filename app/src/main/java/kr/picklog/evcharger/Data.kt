@@ -10,81 +10,6 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
-import kotlin.math.cos
-import kotlin.math.sqrt
-
-data class Charger(val id: String, val type: String, val output: Int)
-
-data class Station(
-    val id: String,
-    val name: String,
-    val addr: String,
-    val location: String,
-    val lat: Double,
-    val lng: Double,
-    val useTime: String,
-    val busiNm: String,
-    val busiCall: String,
-    val parkingFree: String,
-    val zcode: String,
-    val floorType: String,
-    val floorNum: String,
-    val note: String,
-    val chargers: List<Charger>,
-)
-
-/** 충전기 상태. 시각은 모두 UTC 기준 epoch 분(min). */
-data class ChargerStatus(val stat: Int, val updMin: Int?, val chargingSinceMin: Int?, val lastEndMin: Int?)
-
-class Snapshot(val takenMin: Int, val byStation: Map<String, Map<String, ChargerStatus>>)
-
-object Codes {
-    fun typeName(code: String): String = when (code) {
-        "01" -> "DC차데모"
-        "02" -> "AC완속"
-        "03" -> "DC차데모+AC3상"
-        "04" -> "DC콤보"
-        "05" -> "DC차데모+DC콤보"
-        "06" -> "DC차데모+AC3상+DC콤보"
-        "07" -> "AC3상"
-        "08" -> "DC콤보(완속)"
-        "09" -> "NACS"
-        "10" -> "DC콤보+NACS"
-        "11" -> "DC콤보2(버스전용)"
-        else -> "기타"
-    }
-
-    fun statName(stat: Int): String = when (stat) {
-        2 -> "충전 가능"
-        3 -> "충전 중"
-        6 -> "예약 중"
-        1 -> "통신 이상"
-        4 -> "운영 중지"
-        5 -> "점검 중"
-        else -> "상태 미확인"
-    }
-}
-
-fun nowMin(): Int = (System.currentTimeMillis() / 60000L).toInt()
-
-fun ago(minutes: Int): String = when {
-    minutes < 1 -> "방금"
-    minutes < 60 -> "${minutes}분 전"
-    minutes < 60 * 24 -> "${minutes / 60}시간 ${minutes % 60}분 전".replace(" 0분", "")
-    else -> "${minutes / (60 * 24)}일 전"
-}
-
-fun duration(minutes: Int): String = when {
-    minutes < 60 -> "${minutes}분"
-    else -> "${minutes / 60}시간 ${minutes % 60}분".replace(" 0분", "")
-}
-
-/** 두 좌표 사이 거리(m). 가까운 거리용 근사식. */
-fun distanceM(lat1: Double, lng1: Double, lat2: Double, lng2: Double): Double {
-    val dy = (lat2 - lat1) * 111_320.0
-    val dx = (lng2 - lng1) * 111_320.0 * cos(Math.toRadians((lat1 + lat2) / 2))
-    return sqrt(dx * dx + dy * dy)
-}
 
 /**
  * 서버는 모두에게 같은 파일만 준다. 위치는 폰 안에서만 쓰고 서버로 보내지 않는다.
@@ -101,6 +26,11 @@ class Repository(private val context: Context) {
         private set
 
     private val statusCache = mutableMapOf<String, Pair<Long, Snapshot>>()
+
+    /** 마지막 상태 받기에서 인터넷 문제 등으로 하나라도 못 받았으면 true. 화면에서 오프라인 안내에 쓴다. */
+    @Volatile
+    var statusFailed = false
+        private set
 
     private fun download(path: String): ByteArray {
         val req = Request.Builder().url("${BuildConfig.DATA_BASE}/$path?t=${System.currentTimeMillis() / 60000}").build()
@@ -143,7 +73,7 @@ class Repository(private val context: Context) {
                 id = a.optString(0), name = a.optString(1), addr = a.optString(2), location = a.optString(3),
                 lat = a.optDouble(4), lng = a.optDouble(5), useTime = a.optString(6), busiNm = a.optString(7),
                 busiCall = a.optString(8), parkingFree = a.optString(9), zcode = a.optString(10),
-                floorType = a.optString(12), floorNum = a.optString(13), note = a.optString(14),
+                kind = a.optString(11), floorType = a.optString(12), floorNum = a.optString(13), note = a.optString(14),
                 chargers = chargers,
             )
         }
@@ -153,6 +83,7 @@ class Repository(private val context: Context) {
     /** 시도별 상태 파일: 1분 안에 받은 것은 다시 받지 않는다. */
     suspend fun loadStatus(zones: Set<String>, maxAgeMs: Long = 60_000L): Map<String, Snapshot> = withContext(Dispatchers.IO) {
         val result = mutableMapOf<String, Snapshot>()
+        var failed = false
         for (z in zones) {
             val cached = statusCache[z]
             if (cached != null && System.currentTimeMillis() - cached.first < maxAgeMs) {
@@ -164,9 +95,11 @@ class Repository(private val context: Context) {
                 statusCache[z] = System.currentTimeMillis() to snap
                 result[z] = snap
             } catch (e: Exception) {
+                failed = true
                 cached?.let { result[z] = it.second }
             }
         }
+        statusFailed = failed
         result
     }
 

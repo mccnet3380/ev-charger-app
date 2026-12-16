@@ -43,6 +43,7 @@ object Watch {
     private const val PREF = "watch"
     private const val WORK = "watch"
     const val CHANNEL = "watch"
+    const val EXTRA_STATION = "station_id"
     const val LIMIT_MIN = 60
 
     fun current(context: Context): String? =
@@ -79,13 +80,15 @@ object Watch {
         }
     }
 
-    fun notify(context: Context, title: String, text: String) {
+    fun notify(context: Context, title: String, text: String, stationId: String) {
         if (Build.VERSION.SDK_INT >= 33 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
         val open = PendingIntent.getActivity(
             context, 0,
-            Intent(context, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP),
+            Intent(context, MainActivity::class.java)
+                .putExtra(EXTRA_STATION, stationId)
+                .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val n = NotificationCompat.Builder(context, CHANNEL)
@@ -119,15 +122,29 @@ class WatchWorker(context: Context, params: WorkerParameters) : CoroutineWorker(
         }
         val snap = repo.loadStatus(setOf(station.zcode), maxAgeMs = 0L)[station.zcode]
         val status = snap?.byStation?.get(station.id)
-        val free = station.chargers.count { status?.get(it.id)?.stat == 2 }
+        val now = nowMin()
+        // 오래 멈춘 '충전 가능'은 믿지 않는다: 최근에 바뀐 빈자리만 알린다.
+        val free = freeCount(station, status, now)
         val waitedMin = ((System.currentTimeMillis() - Watch.since(ctx)) / 60000L).toInt()
         when {
             free > 0 -> {
-                Watch.notify(ctx, "빈자리 생김: ${station.name}", "급속 ${free}대 사용 가능 (${waitedMin}분 기다림). 눌러서 확인하세요.")
+                Watch.notify(
+                    ctx, "빈자리 생김: ${station.name}",
+                    "급속 ${free}대 사용 가능 (${waitedMin}분 기다림). 눌러서 확인하세요.", station.id,
+                )
                 Watch.stop(ctx)
             }
             waitedMin >= Watch.LIMIT_MIN -> {
-                Watch.notify(ctx, "알림 종료: ${station.name}", "${Watch.LIMIT_MIN}분 동안 빈자리가 나지 않아 알림을 끝냈어요.")
+                // 충전소 좌표 기준 근처의 지금 빈 급속 충전소 (사용자 위치는 쓰지 않음)
+                val around = repo.nearby(station.lat, station.lng, 10_000.0, 80)
+                val snaps = repo.loadStatus(around.map { it.zcode }.toSet() + station.zcode)
+                val alts = alternatives(station, around, { s -> snaps[s.zcode]?.byStation?.get(s.id) }, now, Clock.now())
+                val tail = if (alts.isEmpty()) "" else
+                    "\n지금 근처 빈 곳: " + alts.joinToString(", ") { "${it.station.name}(${distanceText(it.distanceM)})" }
+                Watch.notify(
+                    ctx, "알림 종료: ${station.name}",
+                    "${Watch.LIMIT_MIN}분 동안 빈자리가 나지 않아 알림을 끝냈어요.$tail", station.id,
+                )
                 Watch.stop(ctx)
             }
             else -> Watch.schedule(ctx, 2)
